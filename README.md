@@ -1,4 +1,4 @@
-# Multi-Agent Postgres Query Optimizer (LangGraph)
+# QueryOPT
 
 A small LangGraph pipeline where separate "agent" steps draft a SQL query,
 read its `EXPLAIN ANALYZE` plan, critique it, and rewrite it (or add an

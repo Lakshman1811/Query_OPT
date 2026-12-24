@@ -29,6 +29,8 @@ PG_CONFIG = dict(
     password=os.getenv("PG_PASSWORD", "optimizer"),
 )
 
+SEED = 42  # fixed seed so every run produces the same data and the same plans
+
 N_CUSTOMERS = 2_000
 N_PRODUCTS = 500
 N_ORDERS = 50_000
@@ -73,6 +75,8 @@ CREATE TABLE order_items (
 
 
 def seed():
+    random.seed(SEED)
+    Faker.seed(SEED)
     fake = Faker()
     conn = psycopg2.connect(**PG_CONFIG)
     cur = conn.cursor()

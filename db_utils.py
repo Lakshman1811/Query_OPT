@@ -7,9 +7,10 @@ Thin wrapper around psycopg2 for everything the agent graph needs:
 """
 
 import os
-import re
 import psycopg2
 from dotenv import load_dotenv
+
+from sql_guards import is_select_only, validate_index_ddl
 
 load_dotenv()
 
@@ -68,17 +69,6 @@ def get_existing_indexes() -> str:
     return "\n".join(f"{t}.{i}: {d}" for t, i, d in rows)
 
 
-def is_select_only(sql: str) -> bool:
-    """Very defensive check: only allow a single read-only SELECT statement."""
-    cleaned = sql.strip().rstrip(";")
-    if ";" in cleaned:
-        return False
-    forbidden = r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE)\b"
-    if re.search(forbidden, cleaned, re.IGNORECASE):
-        return False
-    return cleaned.strip().upper().startswith("SELECT") or cleaned.strip().upper().startswith("WITH")
-
-
 def run_explain_analyze(sql: str) -> str:
     """Run EXPLAIN (ANALYZE, BUFFERS) on a read-only query and return the plan as text."""
     if not is_select_only(sql):
@@ -117,18 +107,18 @@ def run_select(sql: str, limit: int = 20):
 def apply_index(ddl: str) -> str:
     """
     The ONLY write operation the agent is allowed to perform.
-    Only accepts CREATE INDEX / CREATE INDEX CONCURRENTLY statements.
+    Accepts exactly one CREATE INDEX [CONCURRENTLY] statement (see sql_guards.py).
     """
-    cleaned = ddl.strip().rstrip(";")
-    if not re.match(r"^CREATE\s+(UNIQUE\s+)?INDEX", cleaned, re.IGNORECASE):
-        raise ValueError(f"Refusing to run non-CREATE-INDEX DDL: {ddl}")
+    cleaned, concurrent = validate_index_ddl(ddl)
 
     conn = get_connection()
-    cur = conn.cursor()
     try:
+        # CREATE INDEX CONCURRENTLY cannot run inside a transaction block.
+        conn.autocommit = concurrent
+        cur = conn.cursor()
         cur.execute(cleaned)
-        conn.commit()
+        if not concurrent:
+            conn.commit()
         return f"Applied: {cleaned}"
     finally:
-        cur.close()
-        conn.close()
+        conn.close()  # closing without commit rolls back any uncommitted work

@@ -5,11 +5,23 @@ Usage:
     python main.py "Show me all orders placed by customers from Germany in 2023"
 """
 
+import os
 import sys
 import json
 
 import db_utils
 from optimizer_graph import build_graph
+
+
+def check_groq_key() -> None:
+    """Stop early with a clear message if the Groq key is missing or still the template value."""
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    if not key or key.startswith("your-"):
+        sys.exit(
+            "GROQ_API_KEY is missing or still the placeholder value.\n"
+            "Open .env, set GROQ_API_KEY to your key from https://console.groq.com/, "
+            "save, and run the command again."
+        )
 
 
 def run(question: str):
@@ -63,4 +75,5 @@ if __name__ == "__main__":
         print('Usage: python main.py "your question in plain English"')
         sys.exit(1)
 
+    check_groq_key()
     run(" ".join(sys.argv[1:]))

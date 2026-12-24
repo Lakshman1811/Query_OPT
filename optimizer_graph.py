@@ -3,9 +3,12 @@ The core multi-agent pipeline, built as a LangGraph state machine.
 
 Flow:
 
-    draft_query -> analyze_plan -> critique -> [issues? rewrite : END]
-                        ^                            |
-                        |____________________________|
+    draft_query -> analyze_plan --(error)--> finish
+                        |
+                        v
+                    critique -> [issues? rewrite : finish]
+                        ^                    |
+                        |____________________|
                               (loop, capped at MAX_ITERATIONS)
 
 Each node only touches the shared `OptimizerState` dict, which keeps the
@@ -15,23 +18,22 @@ every query, plan, and critique the agent produced along the way.
 
 import os
 import json
-from typing import TypedDict, List, Optional
+from typing import TypedDict, List
 
 from langgraph.graph import StateGraph, END
-from langchain_openai import ChatOpenAI
 from langchain_groq import ChatGroq
 from dotenv import load_dotenv
 
 import db_utils
+from sql_guards import strip_code_fences, parse_llm_json
 
 load_dotenv()
 
 MAX_ITERATIONS = 3
 
-# llm = ChatOpenAI(
-#     model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-#     temperature=0,
-# )
+# To use OpenAI instead, uncomment this and comment out the ChatGroq block below:
+# from langchain_openai import ChatOpenAI
+# llm = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), temperature=0)
 
 llm = ChatGroq(
     model=os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
@@ -73,9 +75,7 @@ Rules:
 - Do not use INSERT/UPDATE/DELETE/DROP.
 """
     response = llm.invoke(prompt)
-    print(f"[debug] raw response object:\n{response}\n")
-    sql = response.content.strip().strip("```sql").strip("```").strip()
-    print(f"[debug] raw draft SQL:\n{sql}\n")
+    sql = strip_code_fences(response.content)
     state["current_sql"] = sql
     state["iteration"] = 0
     state["history"] = state.get("history", [])
@@ -86,16 +86,10 @@ Rules:
 # ---------------------------------------------------------------------------
 # Node 2: run EXPLAIN ANALYZE on the current query
 # ---------------------------------------------------------------------------
-# def analyze_plan(state: OptimizerState) -> OptimizerState:
-#     plan = db_utils.run_explain_analyze(state["current_sql"])
-#     state["explain_output"] = plan
-#     state["history"].append({"step": "analyze_plan", "plan": plan})
-#     return state
-
 def analyze_plan(state: OptimizerState) -> OptimizerState:
     try:
         plan = db_utils.run_explain_analyze(state["current_sql"])
-    except ValueError as e:
+    except Exception as e:  # ValueError for non-SELECT, psycopg2.Error for bad SQL
         state["explain_output"] = f"ERROR: {e}"
         state["stop"] = True
         state["history"].append({"step": "analyze_plan_error", "error": str(e)})
@@ -103,6 +97,11 @@ def analyze_plan(state: OptimizerState) -> OptimizerState:
     state["explain_output"] = plan
     state["history"].append({"step": "analyze_plan", "plan": plan})
     return state
+
+
+def route_after_analyze(state: OptimizerState) -> str:
+    # If the query could not be explained there is nothing to critique or rewrite.
+    return "finish" if state["stop"] else "critique"
 
 
 # ---------------------------------------------------------------------------
@@ -133,11 +132,10 @@ Respond with strict JSON only, in this shape:
 }}
 """
     response = llm.invoke(prompt)
-    raw = response.content.strip().strip("```json").strip("```").strip()
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = {"issues": ["Could not parse critique output"], "needs_optimization": False}
+    parsed = parse_llm_json(
+        response.content,
+        {"issues": ["Could not parse critique output"], "needs_optimization": False},
+    )
 
     state["issues"] = parsed.get("issues", [])
     state["stop"] = not parsed.get("needs_optimization", False)
@@ -175,11 +173,10 @@ Respond with strict JSON only:
 }}
 """
     response = llm.invoke(prompt)
-    raw = response.content.strip().strip("```json").strip("```").strip()
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = {"fix_type": "none", "sql": "", "reasoning": "Could not parse rewrite output"}
+    parsed = parse_llm_json(
+        response.content,
+        {"fix_type": "none", "sql": "", "reasoning": "Could not parse rewrite output"},
+    )
 
     state["history"].append({"step": "rewrite", **parsed})
 
@@ -188,12 +185,13 @@ Respond with strict JSON only:
             result = db_utils.apply_index(parsed["sql"])
             state.setdefault("applied_indexes", []).append(parsed["sql"])
             state["existing_indexes"] += f"\n{result}"
-        except ValueError as e:
+        except Exception as e:  # rejected DDL, or Postgres error such as "already exists"
             state["history"].append({"step": "rewrite_error", "error": str(e)})
         # query text stays the same; only the index changed
     elif parsed.get("fix_type") == "query" and parsed.get("sql"):
-        if db_utils.is_select_only(parsed["sql"]):
-            state["current_sql"] = parsed["sql"]
+        candidate = strip_code_fences(parsed["sql"])
+        if db_utils.is_select_only(candidate):
+            state["current_sql"] = candidate
         else:
             state["history"].append({"step": "rewrite_error", "error": "Rejected non-SELECT rewrite"})
 
@@ -234,7 +232,11 @@ def build_graph():
 
     graph.set_entry_point("draft_query")
     graph.add_edge("draft_query", "analyze_plan")
-    graph.add_edge("analyze_plan", "critique")
+    graph.add_conditional_edges(
+        "analyze_plan",
+        route_after_analyze,
+        {"critique": "critique", "finish": "finish"},
+    )
     graph.add_conditional_edges(
         "critique",
         route_after_critique,
